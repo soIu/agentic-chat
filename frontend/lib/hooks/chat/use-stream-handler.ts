@@ -853,39 +853,24 @@ export function useStreamHandler({
               type: "text",
               text: `[Failed to upload file: ${file.name || 'unknown'}${file.uploadErrorMessage ? ` — ${file.uploadErrorMessage}` : ''}]`
             })
-          } else if (isImage) {
-            // Upload hasn't settled yet (send happened before step 1
-            // finished) -- fall back to inline base64 so the image isn't
-            // silently dropped. Should be rare in practice.
-            contentBlocks.push({
-              type: "image_url",
-              image_url: {
-                url: `data:${file.mimeType};base64,${file.base64}`
-              }
-            })
           } else {
-            // Upload hasn't resolved yet (or this file predates the 2-step
-            // flow) — fall back to inlining the decoded text content so we
-            // never silently drop the file's content.
-            try {
-              const decodedContent = atob(file.base64 || '')
-              console.log(`📄 Decoded file ${file.name}:`, {
-                mimeType: file.mimeType,
-                size: file.size,
-                contentLength: decodedContent.length,
-                preview: decodedContent.slice(0, 100)
-              })
-              contentBlocks.push({
-                type: "text",
-                text: `**File: ${file.name || 'unknown'}**\n\`\`\`\n${decodedContent}\n\`\`\``
-              })
-            } catch (error) {
-              console.error(`Failed to decode file ${file.name}:`, error)
-              contentBlocks.push({
-                type: "text",
-                text: `[Failed to decode file: ${file.name}]`
-              })
-            }
+            // Upload hasn't resolved yet. This used to fall back to
+            // inlining the raw base64-decoded file content straight into
+            // the prompt -- for non-text files that meant dumping literal
+            // binary bytes as "text" (confirmed 2026-09-14: a 145MB .xlsx
+            // landed whole in one message this way, because the user hit
+            // send a few seconds before /uploadFile finished). That path
+            // is intentionally gone: chat-interface.tsx now blocks send
+            // entirely while any attachment is "uploading", so in normal
+            // operation this branch should be unreachable. If it's hit
+            // anyway (state desync, or a file predating the 2-step flow),
+            // fail loudly instead of silently smuggling cleartext into
+            // the prompt -- the agent is told the file is unavailable,
+            // not handed a broken substitute.
+            contentBlocks.push({
+              type: "text",
+              text: `[Attachment "${file.name || 'unknown'}" was not uploaded before this message was sent -- ask the user to re-attach and resend.]`
+            })
           }
         }
 

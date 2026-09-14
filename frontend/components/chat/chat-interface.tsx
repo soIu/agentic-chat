@@ -769,6 +769,19 @@ export function ChatInterface({
       return
     }
 
+    // Block send while any attachment is still mid-upload. Sending early
+    // used to make use-stream-handler.ts fall back to inlining the raw
+    // (undecoded, often binary) file bytes straight into the prompt --
+    // confirmed 2026-09-14 on a real thread where a 145MB .xlsx landed
+    // in a single message because the user hit send before /uploadFile
+    // finished. That inline fallback is being removed entirely, so this
+    // guard is now the only thing standing between "still uploading" and
+    // a stuck send -- don't remove one without the other.
+    if (attachedFiles.some(f => f.uploadStatus === "uploading")) {
+      setInputError("Masih ada file yang sedang diupload, tunggu sebentar sebelum kirim.")
+      return
+    }
+
     const userMessage = createUserMessage(uiState.input)
     if (attachedFiles.length > 0) {
       userMessage.images = attachedFiles
