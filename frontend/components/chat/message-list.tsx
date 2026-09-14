@@ -1,10 +1,14 @@
-import { memo, useMemo, useEffect, useRef, useState, useCallback } from "react"
+import { memo, useMemo, useEffect, useLayoutEffect, useRef, useState, useCallback } from "react"
 import type { Message } from "@/lib/types"
 import { MessageItem } from "./message-item"
-import { ArrowDown } from "lucide-react"
+import { ArrowDown, Loader2 } from "lucide-react"
+
+// How close to the top (px) triggers loading an older page of messages.
+const NEAR_TOP_THRESHOLD = 300
 
 interface MessageListProps {
   messages: Message[]
+  threadId: string
   showToolCalls?: boolean
   isRegenerating: boolean
   copiedId: string | null
@@ -18,10 +22,17 @@ interface MessageListProps {
   onCancelComment: (messageId: string) => void
   onToggleComment: (messageId: string) => void
   setFeedbackComment: React.Dispatch<React.SetStateAction<{ [messageId: string]: string }>>
+  /** Whether an older page exists beyond what's currently loaded (infinite scroll). */
+  hasMoreOlder?: boolean
+  /** Whether an older-page fetch is currently in flight (prevents duplicate triggers). */
+  isLoadingOlder?: boolean
+  /** Fetch and prepend the next older page. Scroll position is preserved automatically. */
+  onLoadOlder?: () => void
 }
 
 export const MessageList = memo(function MessageList({
   messages,
+  threadId,
   showToolCalls,
   isRegenerating,
   copiedId,
@@ -35,6 +46,9 @@ export const MessageList = memo(function MessageList({
   onCancelComment,
   onToggleComment,
   setFeedbackComment,
+  hasMoreOlder = false,
+  isLoadingOlder = false,
+  onLoadOlder,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const [showScrollButton, setShowScrollButton] = useState(false)
@@ -42,12 +56,21 @@ export const MessageList = memo(function MessageList({
   const lastMessageCountRef = useRef(0)
   const lastContentRef = useRef("")
   const isProgrammaticScrollRef = useRef(false)
-  const firstMessageIdRef = useRef<string | null>(null)
+  // Keyed on threadId (NOT messages[0]?.id) so that prepending older
+  // messages -- which also changes messages[0] -- is never mistaken for a
+  // thread switch. That confusion used to be impossible since nothing ever
+  // prepended to this array; infinite-scroll (2026-09-14) made it possible.
+  const lastThreadIdRef = useRef<string | null>(null)
   const scrollTimeoutRef = useRef<NodeJS.Timeout>()
   const mutationObserverRef = useRef<MutationObserver | null>(null)
   const scrollAttemptsRef = useRef(0)
   const isAutoScrollingRef = useRef(false)
   const lastScrollTopRef = useRef(0)
+  // Set right before onLoadOlder() fires (to the pre-prepend scrollHeight),
+  // consumed by the layout effect below once the older messages have
+  // rendered -- that's what keeps the viewport visually still while content
+  // is added above it instead of jumping.
+  const prependScrollHeightRef = useRef<number | null>(null)
 
   // Memoize lastAssistantId calculation
   const lastAssistantId = useMemo(() => {
@@ -106,9 +129,8 @@ export const MessageList = memo(function MessageList({
   useEffect(() => {
     if (!scrollRef.current || messages.length === 0) return
 
-    const currentFirstMessageId = messages[0]?.id
-    const isInitialLoad = firstMessageIdRef.current === null
-    const threadChanged = firstMessageIdRef.current !== null && firstMessageIdRef.current !== currentFirstMessageId
+    const isInitialLoad = lastThreadIdRef.current === null
+    const threadChanged = lastThreadIdRef.current !== null && lastThreadIdRef.current !== threadId
 
     if (isInitialLoad || threadChanged) {
       isProgrammaticScrollRef.current = true
@@ -222,8 +244,45 @@ export const MessageList = memo(function MessageList({
       })
     }
 
-    firstMessageIdRef.current = currentFirstMessageId
-  }, [messages, scrollToAbsoluteBottom, isAtAbsoluteBottom])
+    lastThreadIdRef.current = threadId
+  }, [messages, threadId, scrollToAbsoluteBottom, isAtAbsoluteBottom])
+
+  /**
+   * Preserve scroll position when older messages are prepended (infinite
+   * scroll). Runs as a layout effect (before paint) so the viewport never
+   * visibly jumps: we know how much scrollHeight grew by, so we push
+   * scrollTop down by exactly that much -- the same content stays under
+   * the user's eyes even though new content now sits above it.
+   */
+  useLayoutEffect(() => {
+    if (prependScrollHeightRef.current === null) return
+    if (!scrollRef.current) {
+      prependScrollHeightRef.current = null
+      return
+    }
+    const delta = scrollRef.current.scrollHeight - prependScrollHeightRef.current
+    scrollRef.current.scrollTop += delta
+    lastScrollTopRef.current = scrollRef.current.scrollTop
+    prependScrollHeightRef.current = null
+  }, [messages])
+
+  /**
+   * Defensive cleanup for prependScrollHeightRef: the layout effect above
+   * only clears it when `messages` actually changes, but a load-older
+   * fetch can finish (isLoadingOlder true -> false) WITHOUT changing
+   * `messages` -- either it failed, or every message in that older page
+   * got filtered out by convertRawMessagesToUi (e.g. a page consisting
+   * only of tool-call-only AI messages with no text). Without this, the
+   * ref would stay armed and apply a stale, wrong scroll adjustment
+   * whenever `messages` next changes for an unrelated reason (e.g.
+   * sending a new message). Runs as a plain effect, after the layout
+   * effect above, so it's a no-op in the normal case (already cleared).
+   */
+  useEffect(() => {
+    if (!isLoadingOlder) {
+      prependScrollHeightRef.current = null
+    }
+  }, [isLoadingOlder])
 
   /**
    * Cleanup observers and timeouts on unmount
@@ -256,7 +315,25 @@ export const MessageList = memo(function MessageList({
    * - Manages auto-scroll state based on position
    */
   const handleScroll = useCallback(() => {
-    if (!scrollRef.current || isProgrammaticScrollRef.current) return
+    if (!scrollRef.current) return
+
+    // Infinite-scroll-up trigger. Deliberately NOT gated by
+    // isProgrammaticScrollRef below -- the scroll-position restoration in
+    // the layout effect above moves scrollTop itself (a programmatic
+    // scroll), and letting this check run against the result is what makes
+    // it correctly stop re-triggering once that restoration has pushed
+    // scrollTop back out of the near-top zone.
+    if (
+      onLoadOlder &&
+      hasMoreOlder &&
+      !isLoadingOlder &&
+      scrollRef.current.scrollTop < NEAR_TOP_THRESHOLD
+    ) {
+      prependScrollHeightRef.current = scrollRef.current.scrollHeight
+      onLoadOlder()
+    }
+
+    if (isProgrammaticScrollRef.current) return
 
     const currentScrollTop = scrollRef.current.scrollTop
     const atBottom = isAtBottom()
@@ -274,7 +351,7 @@ export const MessageList = memo(function MessageList({
     lastScrollTopRef.current = currentScrollTop
     setShowScrollButton(!atBottom)
     shouldAutoScrollRef.current = atBottom
-  }, [isAtBottom, cancelAutoScroll])
+  }, [isAtBottom, cancelAutoScroll, onLoadOlder, hasMoreOlder, isLoadingOlder])
 
   /**
    * Auto-scroll during message streaming
@@ -373,6 +450,11 @@ export const MessageList = memo(function MessageList({
         }}
       >
         <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+          {isLoadingOlder && (
+            <div className="flex justify-center py-2 text-muted-foreground">
+              <Loader2 className="w-4 h-4 animate-spin" />
+            </div>
+          )}
           {messages.map((message, idx) => {
             const isLastMessage = idx === messages.length - 1
             return (

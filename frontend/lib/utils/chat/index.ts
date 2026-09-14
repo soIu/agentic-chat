@@ -10,6 +10,8 @@ export {
   createUserMessage,
   updateMessageInList,
   ensureMessageExists,
+  convertRawMessagesToUi,
+  collapseConsecutiveAssistant,
 } from "./message-helpers"
 
 // Content helpers

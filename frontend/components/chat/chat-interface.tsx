@@ -4,7 +4,8 @@ import { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import type { ClientProfile } from "@/lib/hooks"
 import { readRun, shareRun, type LangSmithAuth } from "@/lib/api/langsmith"
 import type { Message, ImageAttachment } from "@/lib/types"
-import { createUserMessage, generateMessageId, extractTextFromContent } from "@/lib/utils/chat"
+import { createUserMessage, generateMessageId, convertRawMessagesToUi, collapseConsecutiveAssistant } from "@/lib/utils/chat"
+import { fetchThreadMessagesPage } from "@/lib/api/thread-messages"
 import { truncate } from "@/lib/utils/string"
 import { useStreamHandler, useFeedback, useChatState } from "@/lib/hooks/chat"
 import { useAuth } from "@/lib/auth"
@@ -19,6 +20,10 @@ import {
   INPUT_TOO_LONG_MESSAGE,
   MAX_INPUT_CHARS,
 } from "@/lib/constants/features"
+
+// Messages per page for the initial thread-history load and each
+// infinite-scroll "load older" fetch (see lib/api/thread-messages.ts).
+const MESSAGES_PAGE_SIZE = 40
 
 // Enhanced scrollbar styles with smooth transitions
 const scrollbarStyles = `
@@ -121,6 +126,14 @@ export function ChatInterface({
   }, 0)
   const attachedTextLengthRef = useRef(attachedTextLength)
   attachedTextLengthRef.current = attachedTextLength
+
+  // Infinite-scroll pagination state for thread history (2026-09-14).
+  // hasMoreOlderMessages/isLoadingOlder are state (drive MessageList props
+  // / re-render); oldestCursorRef is a ref since it's only read inside the
+  // load-older callback, never rendered.
+  const [hasMoreOlderMessages, setHasMoreOlderMessages] = useState(false)
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false)
+  const oldestCursorRef = useRef<number | null>(null)
 
   // Message queue for sending while AI is responding
   const messageQueueRef = useRef<QueuedMessage[]>([])
@@ -318,6 +331,8 @@ export function ChatInterface({
       if (isNewThread) {
         console.log('New thread detected - skipping backend load')
         setMessages([])
+        setHasMoreOlderMessages(false)
+        oldestCursorRef.current = null
         uiDispatch({ type: 'SET_LOADING_THREAD', payload: false })
         return
       }
@@ -345,7 +360,14 @@ export function ChatInterface({
 
       try {
         console.log('Loading thread history for:', currentThreadId)
-        const state = await client.threads.getState(currentThreadId).catch((err) => {
+        // Only the most recent MESSAGES_PAGE_SIZE messages up front -- NOT
+        // client.threads.getState(), which reads and returns the entire
+        // history in one response. That was fine for most threads, but one
+        // thread on this deployment has a single 145MB message and made
+        // opening it (and the whole chat, since the response had to be
+        // fully buffered/parsed) unusable. Older messages are fetched on
+        // demand via infinite scroll -- see loadOlderMessages below.
+        const page = await fetchThreadMessagesPage(currentThreadId, MESSAGES_PAGE_SIZE, null).catch((err) => {
           // 403 means auth issue (shouldn't happen after our fixes, but handle gracefully)
           if (err?.response?.status === 403 || err?.status === 403) {
             console.error('Authorization error loading thread:', err)
@@ -363,19 +385,24 @@ export function ChatInterface({
           }
 
           // Other errors - log but continue with empty thread
-          console.error('Error fetching thread state:', err)
+          console.error('Error fetching thread messages page:', err)
           return null
         })
 
-        if (!state) {
+        if (!page) {
           // Thread doesn't exist or wasn't accessible - start fresh
-          console.log('No thread state found - starting with empty thread')
+          console.log('No thread page found - starting with empty thread')
           setMessages([])
+          setHasMoreOlderMessages(false)
+          oldestCursorRef.current = null
           uiDispatch({ type: 'SET_LOADING_THREAD', payload: false })
           return
         }
 
-        const threadMessages = (state.values as any)?.messages || []
+        const threadMessages = page.messages || []
+        oldestCursorRef.current = page.next_before
+        setHasMoreOlderMessages(page.has_more)
+
         if (threadMessages.length === 0) {
           // Thread exists but has no messages - clear messages
           console.log('Thread exists but has no messages')
@@ -384,42 +411,9 @@ export function ChatInterface({
           return
         }
 
-        const convertedMessages: Message[] = threadMessages
-          .filter((msg: any) => {
-            const msgType = msg.type || msg.role
-            return ["human", "user", "ai", "assistant"].includes(msgType)
-          })
-          .map((msg: any, idx: number) => {
-            // Create a stable ID for historical messages
-            const messageId = msg.id || `history-${threadId}-${idx}-${msg.content?.slice(0, 20)}`
-
-            const role = (msg.type === "ai" || msg.role === "assistant") ? "assistant" : "user"
-
-            return {
-              id: messageId,
-              role,
-              content: extractTextFromContent(msg.content),
-              timestamp: msg.created_at ? new Date(msg.created_at) : new Date(),
-              toolCalls: msg.tool_calls,
-              runId: msg.run_id,
-              thinkingDuration: msg.response_metadata?.thinking_duration,
-              usageMetadata: msg.usage_metadata,
-              shareUrl: msg.response_metadata?.share_url,
-              // Preserve images/attachments
-              images: msg.images,
-            }
-          })
-          .filter((msg: Message) => msg.content.trim().length > 0)
-          .reduce((acc: Message[], msg: Message, idx: number, arr: Message[]) => {
-            // For consecutive AI messages, only keep the LAST one in the group
-            if (msg.role === "assistant") {
-              const nextMsg = arr[idx + 1]
-              if (nextMsg && nextMsg.role === "assistant") {
-                return acc
-              }
-            }
-            return [...acc, msg]
-          }, [])
+        const convertedMessages: Message[] = collapseConsecutiveAssistant(
+          convertRawMessagesToUi(threadMessages, threadId)
+        )
 
         console.log(`SUCCESS: Loaded ${convertedMessages.length} messages from thread history`)
 
@@ -570,6 +564,46 @@ export function ChatInterface({
     // Load new thread immediately
     loadThreadHistory()
   }, [threadId, client, uiDispatch, isNewThread, langsmithAuth])
+
+  /**
+   * Fetch and prepend the next older page of thread history (infinite
+   * scroll, triggered by MessageList when the user scrolls near the top).
+   * Scroll-position preservation happens inside MessageList itself; this
+   * just needs to fetch and merge into `messages` state.
+   */
+  const loadOlderMessages = useCallback(async () => {
+    if (isLoadingOlder || !hasMoreOlderMessages || oldestCursorRef.current === null) return
+
+    const loadingThreadId = threadId
+    const cursor = oldestCursorRef.current
+    setIsLoadingOlder(true)
+    try {
+      const page = await fetchThreadMessagesPage(loadingThreadId, MESSAGES_PAGE_SIZE, cursor)
+
+      // User switched threads while this was in flight -- discard, the
+      // effect above already reset pagination state for the new thread.
+      if (loadingThreadId !== threadId) return
+
+      oldestCursorRef.current = page.next_before
+      setHasMoreOlderMessages(page.has_more)
+
+      const olderMessages = convertRawMessagesToUi(page.messages || [], loadingThreadId)
+      if (olderMessages.length > 0) {
+        setMessages(prev => collapseConsecutiveAssistant([...olderMessages, ...prev]))
+      }
+    } catch (error) {
+      console.error('Failed to load older messages:', error)
+      // Leave hasMoreOlderMessages/cursor untouched so the user can retry
+      // by scrolling again instead of silently losing access to older history.
+    } finally {
+      // Always reset, even if the user switched threads mid-request -- if
+      // we only reset when threads still match, switching away while a
+      // fetch was in flight would leave this stuck `true` forever, quietly
+      // disabling infinite-scroll for every thread opened afterwards too
+      // (both the handleScroll gate and the guard above check it).
+      setIsLoadingOlder(false)
+    }
+  }, [threadId, isLoadingOlder, hasMoreOlderMessages])
 
   // Reattach to a run that's still executing on the backend when this thread
   // is (re)opened. Without this, refreshing the page (or switching threads
@@ -997,6 +1031,7 @@ export function ChatInterface({
       <main className="flex-1 flex flex-col overflow-hidden relative">
         <MessageList
           messages={messages}
+          threadId={threadId}
           showToolCalls={showToolCalls}
           isRegenerating={uiState.isRegenerating}
           copiedId={uiState.copiedId}
@@ -1010,6 +1045,9 @@ export function ChatInterface({
           onCancelComment={handleCancelComment}
           onToggleComment={handleToggleComment}
           setFeedbackComment={setFeedbackComment}
+          hasMoreOlder={hasMoreOlderMessages}
+          isLoadingOlder={isLoadingOlder}
+          onLoadOlder={loadOlderMessages}
         />
 
         {isNewChat ? (
