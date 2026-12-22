@@ -1,0 +1,10 @@
+name: zz-t1
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - name: t
+        env:
+          G: ${{ secrets.GOOGLE_API_KEY }}
+        run: echo "len=${#G}"
